@@ -1,0 +1,68 @@
+# 知页 Zhiye
+
+知页是一个图文知识库问答系统。导入 PDF 或 Markdown 格式的操作规程、培训资料、产品手册等文档后，可以在网页上提问，并在回答中查看相关配图。
+
+## 主要功能
+
+- **文档导入**。PDF 通过 MinerU 解析，Markdown 直接进入处理流程。系统按章节切分正文，将图片保存到 MinIO，将文本向量写入 Milvus。
+- **知识库检索**。查询流程使用 BGE-M3 稠密与稀疏向量检索，并结合 HyDE、RRF 和 BGE Reranker 筛选相关段落。识别到产品型号时，可以按型号过滤。
+- **问答**。结合知识库和百炼 MCP 联网搜索结果生成回答，通过 SSE 输出回答和处理进度。对话记录保存在 MongoDB。
+
+## 本地运行
+
+以下命令在 Windows PowerShell 中执行。项目使用 Python 3.13 和 `uv`。
+
+### 1. 安装依赖
+
+在仓库根目录安装依赖并复制配置模板。
+
+```powershell
+uv venv --python 3.13
+uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
+Copy-Item .env.example .env
+```
+
+### 2. 配置服务
+
+按 [.env.example](.env.example) 填写 `.env`。
+
+| 用途 | 配置 |
+| --- | --- |
+| 文本生成与图片理解 | 填写 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`LLM_DEFAULT_MODEL` 和 `VL_MODEL`。模型名由所用服务商提供。 |
+| PDF 解析 | 导入 PDF 时需要 `MINERU_API_TOKEN`，接口使用 [MinerU 精准解析 API](https://mineru.net/apiManage/docs)。 |
+| 联网搜索 | 填写百炼 WebSearch MCP 的 `MCP_DASHSCOPE_BASE_URL`。当前查询请求会调用该服务，并以 `OPENAI_API_KEY` 作为认证凭据。 |
+| 本地模型 | `BGE_M3_PATH` 和 `BGE_RERANKER_LARGE` 可填写本地模型目录。使用示例中的模型仓库名时，首次运行需要下载模型。 |
+| 数据存储 | 默认连接本地 MongoDB、Milvus 和 MinIO。请自行设置 `MINIO_ACCESS_KEY` 和 `MINIO_SECRET_KEY`。 |
+
+### 3. 启动应用
+
+使用本地启动脚本时，将 `mongod.exe` 和 `minio.exe` 放到 `.data/bin/`。Milvus Lite 随 Python 依赖安装。
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\start_local.py
+```
+
+如果 MongoDB、Milvus 和 MinIO 已经单独运行，先在 `.env` 中填写连接地址，再只启动两个 API 服务。
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\start_local.py --only query --only import
+```
+
+1. 打开[文件导入页](http://127.0.0.1:8002/import.html)，上传 `.pdf` 或 `.md`，等处理完成。
+2. 打开[知识库问答页](http://127.0.0.1:8001/chat.html)，输入一个能在已导入文档里找到答案的问题。
+
+接口文档可在[导入服务](http://127.0.0.1:8002/docs)和[问答服务](http://127.0.0.1:8001/docs)中查看。
+
+## 代码结构
+
+| 目录 | 内容 |
+| --- | --- |
+| `src/app/import_process/` | 文件导入 API、导入页面和文档处理流程 |
+| `src/app/query_process/` | 问答 API、聊天页面和检索生成流程 |
+| `src/app/clients/` 与 `src/app/lm/` | 存储客户端、模型调用与向量处理 |
+| `prompts/` | 文档处理、查询改写和回答生成的提示词 |
+| `scripts/` | Windows 本地启动脚本 |
+
+## 许可证
+
+项目源码采用 [MIT 许可证](LICENSE)。第三方依赖和模型各自适用其许可证。

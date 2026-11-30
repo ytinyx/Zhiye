@@ -1,0 +1,137 @@
+import shutil
+from pathlib import Path
+import uuid
+import uvicorn
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from starlette.middleware.cors import CORSMiddleware
+from app import PROJECT_NAME
+from app.core.logger import logger
+from fastapi import File,UploadFile
+
+from app.import_process.agent.state import get_default_state
+from app.utils.task_utils import *
+from app.utils.sse_utils import create_sse_queue, SSEEvent, sse_generator
+from app.clients.mongo_history_utils import *
+from app.import_process.agent.main_graph import kb_import_app
+from app.core.logger import PROJECT_ROOT
+
+app = FastAPI(
+    title=f"{PROJECT_NAME} · 知识库导入示例",
+    description="演示 PDF 和 Markdown 文件的上传、解析和入库。",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/import.html", response_class=FileResponse)
+async def get_import_page():
+    """返回文件导入前端页面：import.html"""
+    # 拼接HTML文件绝对路径，基于项目根目录定位
+    html_abs_path = PROJECT_ROOT / "src/app/import_process/page/import.html"
+    # 日志记录页面访问的文件路径，方便排查文件不存在问题
+    logger.info(f"前端页面访问，文件绝对路径：{html_abs_path}")
+
+    # 校验文件是否存在，不存在则抛出404异常
+    if not os.path.exists(html_abs_path):
+        logger.error(f"前端页面文件不存在，路径：{html_abs_path}")
+        raise HTTPException(status_code=404, detail="import.html page not found")
+
+    # 以FileResponse返回HTML文件，浏览器自动渲染
+    return FileResponse(
+        path=html_abs_path,
+        media_type="text/html"  # 显式指定媒体类型为HTML，确保浏览器正确解析
+    )
+
+# 函数，启动Langchain解释文档的流程
+def run_graph_task(task_id: str, local_dir: str, local_file_path: str):
+    try:
+        # 1. 更新任务全局状态为：处理中
+        update_task_status(task_id, "processing")
+        logger.info(f"[{task_id}] 开始执行LangGraph全流程，本地文件路径：{local_file_path}")
+
+        # 2. 初始化LangGraph状态：加载默认状态 + 注入当前任务的核心参数
+        init_state = get_default_state()
+        init_state["task_id"] = task_id  # 任务ID关联
+        init_state["local_dir"] = local_dir  # 任务本地目录
+        init_state["local_file_path"] = local_file_path  # 上传文件本地路径
+
+        # 3. 流式执行LangGraph全流程（stream模式：实时获取每个节点的执行结果）
+        for event in kb_import_app.stream(init_state):
+            for node_name, node_result in event.items():
+                # 记录每个节点完成的日志，包含任务ID和节点名，方便追踪执行顺序
+                logger.info(f"[{task_id}] LangGraph节点执行完成：{node_name}")
+                # 将完成的节点名加入【已完成列表】，前端轮询/status/{task_id}可实时获取
+                # add_done_task(task_id, node_name)
+        # kb_import_app.invoke(init_state)
+        # 4. 全流程执行完成，更新任务全局状态为：已完成
+        update_task_status(task_id, "completed")
+        logger.info(f"[{task_id}] LangGraph全流程执行完毕，任务完成")
+
+    except Exception as e:
+        # 5. 捕获全流程异常，更新任务全局状态为：失败，并记录错误日志（含堆栈）
+        update_task_status(task_id, "failed")
+        logger.error(f"[{task_id}] LangGraph全流程执行失败，异常信息：{str(e)}", exc_info=True)
+
+# 接口1：文件导入
+@app.post("/upload", summary="文件上传接口", description="支持多文件批量上传，自动触发知识库导入全流程")
+async def upload_files(
+    background_tasks: BackgroundTasks,
+    files: List[UploadFile] = File(...)
+):
+    # 1. 构建本地存储根目录：项目根目录/output/YYYYMMDD（按日期分层，方便管理）
+    today_str = datetime.now().strftime("%Y%m%d")
+    date_based_root_dir: Path = PROJECT_ROOT / "output" / today_str
+    # 初始化任务ID列表，用于返回给前端（一个文件对应一个TaskID）
+    task_ids = []
+    # 2. 遍历处理每个上传的文件（多文件批量处理，各自独立生成TaskID）
+    for file in files:
+        # 生成全局唯一TaskID（UUID4），作为单个文件的全流程标识
+        task_id = str(uuid.uuid4())
+        task_ids.append(task_id)
+        logger.info(f"[{task_id}] 开始处理上传文件，文件名：{file.filename}，文件类型：{file.content_type}")
+
+        # 3. 标记「文件上传」阶段为「运行中」，前端轮询可查
+        add_running_task(task_id, "upload_file")
+
+        # 4. 构建该任务的本地独立目录：output/YYYYMMDD/TaskID，避免多文件重名冲突
+        task_local_dir: Path = date_based_root_dir / task_id
+        task_local_dir.mkdir(parents=True, exist_ok=True)
+
+        # 5. 构建上传文件的本地保存绝对路径
+        local_file_abs_path: Path = task_local_dir / file.filename
+
+        # 6. 将上传的文件保存到本地临时目录
+        with local_file_abs_path.open("wb") as file_buffer:
+            shutil.copyfileobj(file.file, file_buffer)
+        logger.info(f"[{task_id}] 文件已保存至本地，路径：{local_file_abs_path}")
+
+        # 7. 标记「文件上传」阶段为「已完成」
+        add_done_task(task_id, "upload_file")
+
+        # 8. 将LangGraph全流程处理加入FastAPI后台任务
+        background_tasks.add_task(
+            run_graph_task,
+            task_id,
+            str(task_local_dir),
+            str(local_file_abs_path)
+        )
+        logger.info(f"[{task_id}] 已将LangGraph全流程加入后台任务，任务已启动")
+    logger.info(f"多文件上传处理完毕，共处理{len(files)}个文件，生成TaskID列表：{task_ids}")
+    return {
+        "code": 200,
+        "message": f"Files uploaded successfully, total: {len(files)}",
+        "task_ids": task_ids
+    }
+
+
+
+
+if __name__ == '__main__':
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+

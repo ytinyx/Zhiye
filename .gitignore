@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.cache/
+.data/
+logs/
+output/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+
+/src/app/import_process/api/data/
+/src/app/import_process/api/log.txt
