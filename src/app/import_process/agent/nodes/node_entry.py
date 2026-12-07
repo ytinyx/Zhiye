@@ -29,15 +29,17 @@ def node_entry(state: ImportGraphState) -> ImportGraphState:
         add_done_task(state["task_id"], "node_entry")
         return state
 
-    # 2.判断类型  a.b/c/d/e.pfd
-    if local_file_path.endswith(".pdf"):
+    # 2.判断类型
+    file_path = Path(local_file_path)
+    suffix = file_path.suffix.lower()
+    if suffix == ".pdf":
         # pdf
         state["is_pdf_read_enabled"] = True
         state["is_md_read_enabled"] = False  #严谨
         state["pdf_path"] = local_file_path
         state["md_path"] = ""
         logger.debug("传入的文件类型：{} 是 pdf！",local_file_path)
-    elif local_file_path.endswith(".md"):
+    elif suffix == ".md":
         state["is_pdf_read_enabled"] = False
         state["is_md_read_enabled"] = True
         state["md_path"] = local_file_path
@@ -51,7 +53,7 @@ def node_entry(state: ImportGraphState) -> ImportGraphState:
         return state
 
     # 3.file_title 文件名字  a/b/xxx.pdf  ===> xxx
-    state["file_title"] = Path(local_file_path).stem
+    state["file_title"] = file_path.stem
 
     # 设置节点结束通知
     add_done_task(state["task_id"], "node_entry")

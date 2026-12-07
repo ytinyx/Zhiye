@@ -2,15 +2,18 @@ import mimetypes
 import os
 import re
 import base64
-from pathlib import Path
+from html import escape
+from pathlib import Path, PurePosixPath
 from typing import Dict, List, Tuple, Deque
 from collections import deque
+from urllib.parse import quote, unquote, urlsplit
 
 # MinIO相关依赖
 from minio.deleteobjects import DeleteObject
 
 # 【核心改造1：移除原生OpenAI，导入LangChain工具类和多模态消息模块】
 from app.clients.minio_utils import get_minio_client
+from app.import_process.agent.markdown_images import MarkdownImageError, find_markdown_images
 from app.import_process.agent.state import ImportGraphState
 from app.utils.task_utils import add_running_task, add_done_task
 from langchain_core.output_parsers import StrOutputParser
@@ -57,10 +60,36 @@ def step_1_get_content(state) -> Tuple[str, Path, Path]:
         state['md_content'] = md_content
 
     images_path_obj = md_path.parent / "images"
-    if not images_path_obj.exists():
-        raise ValueError("images文件夹不存在!")
-
     return md_content, md_path, images_path_obj
+
+
+def collect_markdown_images(md_content, images_dir):
+    references = []
+    targets = {}
+    for image in find_markdown_images(md_content):
+        url = urlsplit(image.destination)
+        if url.netloc or url.scheme in {"http", "https", "data"}:
+            continue
+        path = PurePosixPath(unquote(url.path))
+        if (
+            url.scheme or not path.name or path.parent not in (PurePosixPath("."), PurePosixPath("images"))
+            or any(char in path.name for char in '\\:\0')
+            or not is_supported_image(path.name)
+        ):
+            raise MarkdownImageError(f"图片引用须指向支持的本地文件，如 images/panel.png：{image.destination}")
+
+        asset = images_dir / path.name
+        if not asset.is_file() or asset.resolve().parent != images_dir.resolve():
+            raise MarkdownImageError(f"缺少配图 images/{path.name}，请和 Markdown 一起上传。")
+
+        name = asset.resolve().name
+        references.append((image, name))
+        if name not in targets:
+            before = md_content[max(0, image.start - 100):image.start]
+            after = md_content[image.end:image.end + 100]
+            targets[name] = (name, str(asset), (before, after))
+    return references, list(targets.values())
+
 
 @step_log('step_2_scan_images')
 def step_2_scan_images(md_content, images_dir_obj) -> List[Tuple[str, str, Tuple[str, str]]]:
@@ -105,6 +134,7 @@ def step_3_image_summary(image_targets, stem) -> Dict[str, str]:
         # 读取图片内容，转成base64
         image_bytes = Path(image_path).read_bytes()
         image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+        image_type = mimetypes.guess_type(image_path)[0]
         # 加载提示词模板
         prompt = load_prompt('image_summary', root_folder=stem, image_content=content)
         # 创建HumanMessage
@@ -113,7 +143,7 @@ def step_3_image_summary(image_targets, stem) -> Dict[str, str]:
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:image/jpeg;base64,{image_base64}"
+                        "url": f"data:{image_type};base64,{image_base64}"
                     }
                 },
                 {
@@ -129,72 +159,67 @@ def step_3_image_summary(image_targets, stem) -> Dict[str, str]:
         image_summaries[image_name] = summary
     return image_summaries
 
-@step_log('step_4_upload_images_replace')
-def step_4_upload_images_replace(image_summaries, image_targets, md_content, stem) -> str:
-    # 5. 上传图片到minio服务器,替换图片的本地地址和描述!返回替换后的md_content内容
-    # 遍历图片目标列表上传到minio
+@step_log('step_4_upload_images')
+def step_4_upload_images(image_targets, stem, *, markdown_task_id: str | None = None) -> Dict[str, str]:
     minio = get_minio_client()
-    # a.判断这些图片的md文件以前是否上传过
-    logger.debug("判断这些图片的md文件以前是否上传过")
-    objects_info = minio.list_objects(
-        bucket_name=minio_config.bucket_name,  # knowledge-base-files
-        prefix=minio_config.minio_img_dir[1:] + '/' + stem,  # upload-images/华为擎云B730 用户指南-(PUCZ,Windows11_03,zh-cn)
-        recursive=True
-    )
-    objects_info = list(objects_info)
-    logger.debug("objects_info: {}", objects_info)
-    logger.debug("object_info大小：{}", len(objects_info))
-    if objects_info and len(objects_info) > 0:
-        # b.挨个删除以前上传过的图片对象
-        logger.debug("挨个删除以前上传过的图片对象")
-        delete_errors = minio.remove_objects(
+    directory = minio_config.minio_img_dir.strip("/") or "images"
+    if markdown_task_id is not None:
+        prefix = f"{directory}-markdown/{stem}/{markdown_task_id}/"
+    else:
+        prefix = f"{directory}/{stem}/"
+        old_objects = minio.list_objects(
             bucket_name=minio_config.bucket_name,
-            delete_object_list=[DeleteObject(obj.object_name) for obj in objects_info]
+            prefix=prefix,
+            recursive=True,
         )
-        for delete_error in delete_errors:
-            logger.error("删除图片对象时出错: {}", delete_error)
+        old_objects = [DeleteObject(obj.object_name) for obj in old_objects]
+        if old_objects:
+            delete_errors = minio.remove_objects(
+                bucket_name=minio_config.bucket_name,
+                delete_object_list=old_objects,
+            )
+            for delete_error in delete_errors:
+                logger.error("删除图片对象时出错: {}", delete_error)
 
-        logger.debug("删除完成")
-    # c.上传现在的图片对象
-    logger.debug("上传现在的图片对象")
-
-    # 拼接所有图片在minio中的新链接
-    new_image_path = {}  # 图片名:新链接
+    scheme = "https" if minio_config.minio_secure else "http"
+    bucket_url = f"{scheme}://{minio_config.endpoint}/{minio_config.bucket_name}"
+    image_urls = {}
     for image_name, image_path, _ in image_targets:
+        object_name = prefix + image_name
         minio.fput_object(
             bucket_name=minio_config.bucket_name,
-            object_name=minio_config.minio_img_dir + '/' + stem + '/' + image_name,
+            object_name=object_name,
             file_path=image_path,
-            content_type=mimetypes.guess_type(image_path)[0]  # MIME类型
+            content_type=mimetypes.guess_type(image_path)[0],
         )
-        logger.debug("上传图片对象 {} 完成", image_path)
+        image_urls[image_name] = f"{bucket_url}/{quote(object_name, safe='/')}"
+    return image_urls
 
-        new_image_path[image_name] = 'http://' + minio_config.endpoint + '/' + minio_config.bucket_name \
-                                      + minio_config.minio_img_dir + '/' + stem + '/' + image_name
 
-    # 把图片，新链接，图片总结三个元素组织到一起
-    image_infos = []  # (图片名,新链接,图片总结)
-    for image_name, image_summary in image_summaries.items():
-        image_infos.append((image_name, new_image_path[image_name], image_summary))
+def markdown_image_link(summary, url):
+    alt_text = escape(" ".join(summary.split()), quote=False)
+    alt_text = alt_text.translate(str.maketrans({"[": "&#91;", "]": "&#93;", "\\": "&#92;"}))
+    return f"![{alt_text}]({url})"
 
-    # 遍历 替换md_content中的图片地址，总结
-    if image_infos and len(image_infos) > 0:
-        for image_name,new_image_path,image_summary in image_infos:
-            # rep = re.compile(r'!\[.*?\]\(' + re.escape(image_name) + r'.*?\)')
-            rep = re.compile(r"!\[.*?\]\(.*?" + re.escape(image_name) + r".*?\)")
-            '''
-            # 进行替换
-            # 方法	作用	结果	你用它来干嘛
-            # findall	查找所有匹配	返回匹配到的文本列表	找图片、找内容
-            # finditer	查找所有匹配	返回带位置的匹配对象	截取上下文、取位置
-            # sub	    查找 + 替换	返回替换后的新文本	改内容、换链接
-            # md_content = rep.sub(f"![{summary}]({url})", md_content)
-            # - 每匹配到一次，就执行这个函数
-            # - 函数返回什么字符串，就原样拿去替换
-            # - re 不再去解析里面的 \T 、 \1 这些东西
-            '''
-            md_content = rep.sub(lambda _: f'![{image_summary}]({new_image_path})',md_content)
+
+def replace_pdf_images(md_content, image_summaries, image_urls):
+    for name, summary in image_summaries.items():
+        pattern = re.compile(r"!\[.*?\]\(.*?" + re.escape(name) + r".*?\)")
+        md_content = pattern.sub(lambda _: markdown_image_link(summary, image_urls[name]), md_content)
     return md_content
+
+
+def replace_markdown_images(md_content, references, image_summaries, image_urls):
+    parts = []
+    end = 0
+    for image, name in references:
+        parts.append(md_content[end:image.start])
+        parts.append(markdown_image_link(image_summaries[name], image_urls[name]))
+        end = image.end
+    parts.append(md_content[end:])
+    return "".join(parts)
+
+
 @step_log('step_5_backup_md_file')
 def step_5_backup_md_file(md_path_obj, new_md_content) -> Path:
     if not md_path_obj:
@@ -209,34 +234,36 @@ def step_5_backup_md_file(md_path_obj, new_md_content) -> Path:
     return new_md_path_obj
 @node_log("node_md_img")
 def node_md_img(state: ImportGraphState) -> ImportGraphState:
+    """Upload referenced pictures and add their descriptions to the Markdown."""
     add_running_task(state["task_id"], "node_md_img")
-    """
-    节点: 图片处理 (node_md_img)
-    为什么叫这个名字: 处理 Markdown 中的图片资源 (Image)。
-    实现步骤: 
-      1. 进行任务和日志处理 
-      2. 进行核心参数校验 [校验md_path/md_content/返回images的文件夹地址]
-      3. 查找md中使用的图片和上下文 [传入md_content和images文件夹,返回进行模型访问准备 
-      [(图片名,图片地址,(上文,下文))] -> List[Tuple[str,str,Tulpe[str,str]]]
-      4. 进行图片内容总结和处理[调用多模态模型,总结图片内容,最终返回 [(图片名,总结)]
-      5. 上传图片到minio服务器,替换图片的本地地址和描述!返回替换后的md_content内容
-      6. 备份新的md内容,改为 原名称_new.md
-      7. 进行md_path和md_content内容更新(state)
-      8. 返回目标结果即可
-    """
-    # 2. 进行核心参数校验 [校验md_path/md_content/返回images的文件夹地址]
     md_content, md_path_obj, images_dir_obj = step_1_get_content(state)
-    # 3.查找md中使用的图片和上下文 [传入md_content和images文件夹,返回进行模型访问准备
-    image_targets = step_2_scan_images(md_content, images_dir_obj)
-    # 4.进行图片内容总结和处理[调用多模态模型,总结图片内容,最终返回 [(图片名,总结)]
+    is_markdown = state.get("is_md_read_enabled")
+    if is_markdown:
+        references, image_targets = collect_markdown_images(md_content, images_dir_obj)
+    elif images_dir_obj.is_dir():
+        image_targets = step_2_scan_images(md_content, images_dir_obj)
+    else:
+        # MinerU may omit the images directory when the PDF contains only text.
+        try:
+            _, image_targets = collect_markdown_images(md_content, images_dir_obj)
+        except MarkdownImageError as error:
+            raise ValueError("PDF 解析结果缺少可用的配图。") from error
+
+    if not image_targets:
+        add_done_task(state["task_id"], "node_md_img")
+        return state
+
     image_summaries = step_3_image_summary(image_targets, md_path_obj.stem)
-    # 5.上传图片到minio服务器,替换图片的本地地址和描述!返回替换后的md_content内容
-    new_md_content = step_4_upload_images_replace(image_summaries, image_targets, md_content, md_path_obj.stem)
-    # 6.备份新的md内容,改为 原名称_new.md
-    new_md_file_path = step_5_backup_md_file(md_path_obj, new_md_content)
-    # 7. 进行md_path和md_content内容更新(state)
-    state['md_path'] = str(new_md_file_path)
-    state['md_content'] = new_md_content
+    image_urls = step_4_upload_images(
+        image_targets, md_path_obj.stem, markdown_task_id=state["task_id"] if is_markdown else None,
+    )
+    if is_markdown:
+        new_md_content = replace_markdown_images(md_content, references, image_summaries, image_urls)
+    else:
+        new_md_content = replace_pdf_images(md_content, image_summaries, image_urls)
+    new_md_path = step_5_backup_md_file(md_path_obj, new_md_content)
+    state["md_path"] = str(new_md_path)
+    state["md_content"] = new_md_content
 
     add_done_task(state["task_id"], "node_md_img")
     return state

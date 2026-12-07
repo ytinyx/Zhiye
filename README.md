@@ -1,10 +1,10 @@
 # 知页 Zhiye
 
-知页是一个图文知识库问答系统。导入 PDF 或 Markdown 格式的操作规程、培训资料、产品手册等文档后，可以在网页上提问，并在回答中查看相关配图。
+知页是一个图文知识库问答系统。将操作规程、培训资料、产品手册等导入知识库后，可以在网页上提问，并在回答中查看相关配图。
 
 ## 主要功能
 
-- **文档导入**。PDF 通过 MinerU 解析，Markdown 直接进入处理流程。系统按章节切分正文，将图片保存到 MinIO，将文本向量写入 Milvus。
+- **文档导入**。支持上传 PDF、无图 Markdown，以及单个 Markdown 和它引用的多张本地图片。系统按章节切分正文，将图片保存到 MinIO，将文本向量写入 Milvus。PDF 先通过 MinerU 解析为 Markdown。
 - **知识库检索**。查询流程使用 BGE-M3 稠密与稀疏向量检索，并结合 HyDE、RRF 和 BGE Reranker 筛选相关段落。识别到产品型号时，可以按型号过滤。
 - **问答**。结合知识库和百炼 MCP 联网搜索结果生成回答，通过 SSE 输出回答和处理进度。对话记录保存在 MongoDB。
 
@@ -38,6 +38,14 @@ Copy-Item .env.example .env
 
 使用本地启动脚本时，将 `mongod.exe` 和 `minio.exe` 放到 `.data/bin/`。Milvus Lite 随 Python 依赖安装。
 
+在项目根目录的 PowerShell 中运行以下命令。知页会在独立窗口中打开，可在窗口内切换导入和问答。关闭窗口后，启动器会停止本项目管理的服务。启动和关闭日志保存在 `logs/local-workspace.log`。
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\start_local.py --workspace
+```
+
+也可以在 PowerShell 中启动服务，然后用自己的浏览器打开页面。
+
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\start_local.py
 ```
@@ -50,8 +58,8 @@ Copy-Item .env.example .env
 
 问答服务启动时会加载 Milvus 中已有的商品名和文档切片集合。首次使用时，集合会随文档导入创建。
 
-1. 打开[文件导入页](http://127.0.0.1:8002/import.html)，上传 `.pdf` 或 `.md`，等处理完成。
-2. 打开[知识库问答页](http://127.0.0.1:8001/chat.html)，输入一个能在已导入文档里找到答案的问题。
+1. 打开[文件导入页](http://127.0.0.1:8002/import.html)。选好 PDF 或无图 Markdown，确认清单后开始导入。带图文档在「带图 Markdown」中选择一份 `.md` 和它引用的图片。Markdown 中可写 `![诊断面板](images/panel.png)`。
+2. 任务完成后，从导航进入[知识库问答页](http://127.0.0.1:8001/chat.html)，输入一个能在已导入文档里找到答案的问题。
 
 接口文档可在[导入服务](http://127.0.0.1:8002/docs)和[问答服务](http://127.0.0.1:8001/docs)中查看。
 
@@ -63,6 +71,13 @@ Copy-Item .env.example .env
 4. 在设置中可指定默认模型，也能在输入框下方为下一轮问答切换模型。保存后的选项即时更新。
 
 `.env` 中的聊天模型始终可选。通过页面新增的供应商和默认项保存在 `.data/chat-models.sqlite3`，其中的 API Key 由当前 Windows 用户加密保护。迁移到另一个 Windows 账户后，可通过编辑服务商重新填写密钥。
+
+## 项目文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [系统架构](docs/architecture.md) | 服务职责、导入与问答流程、数据存储和运行边界 |
+| [API 使用说明](docs/api.md) | 请求与响应字段、导入状态和 SSE 事件 |
 
 ## 代码结构
 

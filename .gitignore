@@ -11,6 +11,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.log
+/启动知页.lnk
 
 /src/app/import_process/api/data/
 /src/app/import_process/api/log.txt

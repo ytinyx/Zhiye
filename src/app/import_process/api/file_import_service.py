@@ -1,26 +1,41 @@
+from contextlib import ExitStack
+from datetime import datetime
+from email.message import Message
+from ntpath import isreserved
+import os
 import shutil
 from pathlib import Path
+from typing import Any
 import uuid
+
 import uvicorn
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from starlette.middleware.cors import CORSMiddleware
+
 from app import PROJECT_NAME
-from app.core.logger import logger
-from fastapi import File,UploadFile
-from app.utils.task_utils import *
-from app.utils.sse_utils import create_sse_queue, SSEEvent, sse_generator
-# from app.clients.mongo_history_utils import *
+from app.core.logger import PROJECT_ROOT, logger
 from app.import_process.agent.main_graph import kb_import_app
-from app.core.logger import PROJECT_ROOT
+from app.import_process.agent.markdown_images import MarkdownImageError
+from app.import_process.agent.nodes.node_md_img import IMAGE_EXTENSIONS, is_supported_image
 from app.import_process.agent.state import get_default_state
-import os
-from datetime import datetime
+from app.utils.task_utils import (
+    add_done_task,
+    get_done_task_list,
+    get_running_task_list,
+    get_task_result,
+    get_task_status,
+    set_task_result,
+    update_task_status,
+)
+from app.web import mount_workspace_assets
+
+
 app = FastAPI(
     title=f"{PROJECT_NAME} · 知识库导入",
     description="上传 PDF 或 Markdown，解析图文内容并导入知识库。",
 )
+mount_workspace_assets(app)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -75,53 +90,86 @@ def run_graph_task(task_id: str, local_dir: str, local_file_path: str):
 
     except Exception as e:
         # 5. 捕获全流程异常，更新任务全局状态为：失败，并记录错误日志（含堆栈）
+        if isinstance(e, MarkdownImageError):
+            set_task_result(task_id, "error", str(e))
         update_task_status(task_id, "failed")
         logger.exception("[{}] LangGraph全流程执行失败，异常信息：{}", task_id, e)
 
-# 接口1：文件导入
-@app.post("/upload", summary="文件上传接口", description="支持多文件批量上传，自动触发知识库导入全流程")
-async def upload_files(
+def validate_upload_filename(upload: UploadFile) -> str:
+    filename = upload.filename or ""
+    # The multipart parser strips drive and UNC paths from some filenames.
+    # Check the original header as well so those requests are rejected.
+    header = Message()
+    header["Content-Disposition"] = upload.headers.get("content-disposition", "")
+    original_filename = header.get_param("filename", header="Content-Disposition", failobj="")
+    if (
+        not filename
+        or filename != filename.strip()
+        or filename in {".", ".."}
+        or isreserved(filename)
+        or any(char in filename or char in original_filename for char in ("/", "\\", ":"))
+    ):
+        raise HTTPException(status_code=400, detail="文件名必须是可用的单个文件名，不能包含路径或保留字符。")
+    return filename
+
+
+@app.post(
+    "/upload",
+    summary="文件上传接口",
+    description="支持批量上传 PDF 或 Markdown。配图通过 images 字段随单个 Markdown 文件上传。",
+)
+def upload_files(
     background_tasks: BackgroundTasks,
-    files: List[UploadFile] = File(...)
+    files: list[UploadFile] = File(...),
+    images: list[UploadFile] | None = File(default=None),
 ):
-    # 1. 构建本地存储根目录：项目根目录/output/YYYYMMDD（按日期分层，方便管理）
+    document_names = [validate_upload_filename(file) for file in files]
+    document_types = [Path(name).suffix.lower() for name in document_names]
+    if any(suffix not in {".pdf", ".md"} for suffix in document_types):
+        raise HTTPException(status_code=400, detail="仅支持 PDF（.pdf）和 Markdown（.md）文档。")
+    image_uploads = images or []
+    image_names = [validate_upload_filename(image) for image in image_uploads]
+    if image_names:
+        if document_types != [".md"]:
+            raise HTTPException(status_code=400, detail="配图须与一个 Markdown（.md）文件一起上传。")
+        if len({name.casefold() for name in image_names}) != len(image_names):
+            raise HTTPException(status_code=400, detail="配图文件名不能重复（不区分大小写）。")
+        if any(not is_supported_image(name) for name in image_names):
+            supported_extensions = "、".join(sorted(IMAGE_EXTENSIONS))
+            raise HTTPException(status_code=400, detail=f"配图支持的扩展名为 {supported_extensions}。")
+
     today_str = datetime.now().strftime("%Y%m%d")
-    date_based_root_dir: Path = PROJECT_ROOT / "output" / today_str
-    # 初始化任务ID列表，用于返回给前端（一个文件对应一个TaskID）
-    task_ids = []
-    # 2. 遍历处理每个上传的文件（多文件批量处理，各自独立生成TaskID）
-    for file in files:
-        # 生成全局唯一TaskID（UUID4），作为单个文件的全流程标识
-        task_id = str(uuid.uuid4())
-        task_ids.append(task_id)
-        logger.info(f"[{task_id}] 开始处理上传文件，文件名：{file.filename}，文件类型：{file.content_type}")
+    date_based_root_dir = PROJECT_ROOT / "output" / today_str
+    saved_documents: list[tuple[str, Path]] = []
+    with ExitStack() as rollback:
+        for file, filename in zip(files, document_names, strict=True):
+            task_id = str(uuid.uuid4())
+            task_local_dir = date_based_root_dir / task_id
+            task_local_dir.mkdir(parents=True)
+            rollback.callback(shutil.rmtree, task_local_dir, ignore_errors=True)
 
-        # 3. 标记「文件上传」阶段为「运行中」，前端轮询可查
-        add_running_task(task_id, "upload_file")
+            document_path = task_local_dir / filename
+            with document_path.open("xb") as file_buffer:
+                shutil.copyfileobj(file.file, file_buffer)
+            if image_uploads:
+                images_dir = task_local_dir / "images"
+                images_dir.mkdir()
+                for image, image_name in zip(image_uploads, image_names, strict=True):
+                    with (images_dir / image_name).open("xb") as image_buffer:
+                        shutil.copyfileobj(image.file, image_buffer)
+            saved_documents.append((task_id, document_path))
+        rollback.pop_all()
 
-        # 4. 构建该任务的本地独立目录：output/YYYYMMDD/TaskID，避免多文件重名冲突
-        task_local_dir: Path = date_based_root_dir / task_id
-        task_local_dir.mkdir(parents=True, exist_ok=True)
-
-        # 5. 构建上传文件的本地保存绝对路径
-        local_file_abs_path: Path = task_local_dir / file.filename
-
-        # 6. 将上传的文件保存到本地临时目录
-        with local_file_abs_path.open("wb") as file_buffer:
-            shutil.copyfileobj(file.file, file_buffer)
-        logger.info(f"[{task_id}] 文件已保存至本地，路径：{local_file_abs_path}")
-
-        # 7. 标记「文件上传」阶段为「已完成」
+    for task_id, document_path in saved_documents:
         add_done_task(task_id, "upload_file")
-
-        # 8. 将LangGraph全流程处理加入FastAPI后台任务
         background_tasks.add_task(
             run_graph_task,
             task_id,
-            str(task_local_dir),
-            str(local_file_abs_path)
+            str(document_path.parent),
+            str(document_path),
         )
-        logger.info(f"[{task_id}] 已将LangGraph全流程加入后台任务，任务已启动")
+        logger.info("[{}] 已保存上传文件并加入后台任务，路径：{}", task_id, document_path)
+    task_ids = [task_id for task_id, _ in saved_documents]
     logger.info(f"多文件上传处理完毕，共处理{len(files)}个文件，生成TaskID列表：{task_ids}")
     return {
         "code": 200,
@@ -140,13 +188,15 @@ async def get_task_progress(task_id: str):
     :return: 包含任务全局状态、已完成节点、运行中节点的JSON响应
     """
     # 构造任务状态返回体
-    task_status_info: Dict[str, Any] = {
+    task_status_info: dict[str, Any] = {
         "code": 200,
         "task_id": task_id,
         "status": get_task_status(task_id),  # 任务全局状态：pending/processing/completed/failed
         "done_list": get_done_task_list(task_id),  # 已完成的节点/阶段列表
         "running_list": get_running_task_list(task_id)  # 正在运行的节点/阶段列表
     }
+    if task_status_info["status"] == "failed" and (error := get_task_result(task_id, "error")):
+        task_status_info["error"] = error
     # 记录状态查询日志，方便追踪前端轮询情况
     logger.info(
         f"[{task_id}] 任务状态查询，当前状态：{task_status_info['status']}，已完成节点：{task_status_info['done_list']}")

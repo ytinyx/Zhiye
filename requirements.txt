@@ -11,6 +11,7 @@ langchain>=1.2.12,<2
 langchain-openai>=1.1.11,<2
 langchain-text-splitters>=1.1.1,<2
 langgraph>=1.1.2,<2
+markdown-it-py>=3,<5
 openai-agents==0.4.2
 
 pymilvus[model]>=2.6.10,<3
