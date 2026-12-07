@@ -19,8 +19,7 @@ from app.core.logger import logger
 load_dotenv(find_dotenv())
 def step_7_write_history(state, session_id, history, rewritten_query, message_id):
     """
-     7 把本次处理的核心信息（用户问题、助手答案、商品名、改写查询）写入MongoDB的会话历史
-     包含2个核心操作：1. 写入助手答案（若有）；2. 更新用户原始问题的关联信息
+     7 更新已保存的用户问题，补充商品名和改写后的查询。
      :param state: 字典 - step6更新后的会话状态，包含answer/item_names等字段
      :param session_id: 字符串 - 会话唯一标识
      :param history: 列表[字典] - 近期会话历史（无实际业务逻辑，预留扩展）
@@ -28,16 +27,6 @@ def step_7_write_history(state, session_id, history, rewritten_query, message_id
      :param message_id: 字符串 - 本次用户问题的消息唯一ID（step2生成）
      :return: 字典 - 最终的会话状态（无额外修改，直接返回入参state）
      """
-    # 若会话状态中有助手答案（分支B/C），写入助手消息到历史
-    if state.get("answer"):
-        save_chat_message(
-            session_id=session_id,  # 会话ID，关联所属会话
-            role="assistant",  # 消息角色：助手
-            text=state["answer"],  # 消息内容：向用户确认的提示语/无结果提示语
-            rewritten_query="",  # 助手消息无需改写查询，设为空
-            item_names=state.get("item_names", [])  # 关联的商品名列表（分支B/C均为空）
-        )
-
     # 强制更新本次用户原始问题的关联信息（核心：补充改写查询、商品名）
     save_chat_message(
         session_id=session_id,  # 会话ID，关联所属会话
@@ -295,7 +284,7 @@ def step_4_vectorize_and_query(item_names) -> List[Dict]:
     # 返回所有商品名的向量化+搜索结果列表
     return results
 
-def step_3_extract_info(query, history) -> Dict:
+def step_3_extract_info(query, history, model: str | None = None) -> Dict:
     """
     利用LLM从当前问题以及历史会话中提取出主要询问的商品名称item_names（可多个，JSON列表形式）
     若商品名不够明确则返回空列表，同时根据上下文重新改写问题，保证问题独立完整
@@ -314,7 +303,7 @@ def step_3_extract_info(query, history) -> Dict:
 
     # 1. 先获取llm客户端（用户提起商品名称和重写查询）
     logger.info("Step 3: 正在初始化 LLM 客户端...")
-    client = get_llm_client(json_mode=True)
+    client = get_llm_client(model=model, json_mode=True)
     # 构造历史对话文本，拼接为"角色: 内容"的格式，供LLM做上下文理解
     history_text = ""
     for msg in history:
@@ -382,7 +371,7 @@ def step_3_extract_info(query, history) -> Dict:
         return result
     except Exception as e:
         # 捕获所有异常（如LLM调用失败、JSON解析失败等），记录错误日志
-        logger.error(f"Step 3 LLM 提取失败: {e}")
+        logger.error("Step 3 LLM 提取失败 ({})", type(e).__name__)
         # 异常时返回默认结果：空商品名列表+原始查询
         return {"item_names": [], "rewritten_query": query}
 
@@ -406,7 +395,7 @@ def node_item_name_confirm(state):
     logger.debug(f"Node: 用户消息已初始保存, ID: {message_id}")
 
     # 3. 提取信息
-    extract_res = step_3_extract_info(original_query, history)
+    extract_res = step_3_extract_info(original_query, history, model=state.get("model"))
     item_names = extract_res.get("item_names", [])
     rewritten_query = extract_res.get("rewritten_query", original_query)
 
@@ -432,8 +421,6 @@ def node_item_name_confirm(state):
 
     # 将 history 存入 state，供后续节点（如 node_answer_output）使用
     final_state["history"] = history
-    # 添加本次的对话记录
-    save_chat_message(state['session_id'], "user", state['original_query'], "", state.get("item_names", []))
     # 记录任务结束
     add_done_task(state["session_id"], sys._getframe().f_code.co_name,state["is_stream"])
     return {"item_names": state.get("item_names", []), "rewritten_query": state.get("rewritten_query", "")}

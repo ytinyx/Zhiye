@@ -10,7 +10,7 @@ from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
 
 
-def step_1_create_hyde_doc(rewritten_query: str) -> str:
+def step_1_create_hyde_doc(rewritten_query: str, model: str | None = None) -> str:
     """
     阶段1：利用大模型根据用户查询生成假设性文档（Hypothetical Document）。
     HyDE的核心在于：利用LLM生成一个“虚构但相关”的文档，用该文档的向量去检索真实的文档，
@@ -26,7 +26,7 @@ def step_1_create_hyde_doc(rewritten_query: str) -> str:
     logger.info(f"Step 1: 开始生成假设性文档 (HyDE), Query: {rewritten_query}")
 
     try:
-        llm = get_llm_client()
+        llm = get_llm_client(model=model)
         # 加载提示词模板，生成假设文档
         # 提示词通常引导LLM："请为这个问题写一段专业的回答..."
         hyde_prompt = load_prompt("hyde_prompt", rewritten_query=rewritten_query)
@@ -42,8 +42,8 @@ def step_1_create_hyde_doc(rewritten_query: str) -> str:
         return hyde_doc
 
     except Exception as e:
-        logger.error(f"Step 1: 生成假设文档失败: {e}")
-        raise e
+        logger.error("Step 1: 生成假设文档失败 ({})", type(e).__name__)
+        raise
 
 
 def step_2_search_embedding_hyde(
@@ -152,8 +152,11 @@ def node_search_embedding_hyde(state):
     :return: 包含 hyde_embedding_chunks (检索结果) 和 hyde_doc (假设文档) 的字典
     """
     logger.info("---HyDE (假设文档检索) 节点开始处理---")
+    session_id = state["session_id"]
+    node_name = sys._getframe().f_code.co_name
+    is_stream = state.get("is_stream")
     # 记录任务开始状态
-    add_running_task(state["session_id"], sys._getframe().f_code.co_name, state.get("is_stream"))
+    add_running_task(session_id, node_name, is_stream)
 
     # 1. 参数提取与校验
     # 优先使用改写后的查询，若无则降级使用原始查询
@@ -163,6 +166,7 @@ def node_search_embedding_hyde(state):
 
     if not rewritten_query:
         logger.error("HyDE节点错误: 未找到有效的用户查询 (rewritten_query/original_query 均为空)")
+        add_done_task(session_id, node_name, is_stream)
         return {}
 
     item_names = state.get("item_names")
@@ -172,12 +176,13 @@ def node_search_embedding_hyde(state):
     hyde_doc = ""
     try:
         logger.info("Step 1: 开始生成假设性文档 (HyDE Doc)...")
-        hyde_doc = step_1_create_hyde_doc(rewritten_query)
+        hyde_doc = step_1_create_hyde_doc(rewritten_query, model=state.get("model"))
         logger.info(f"Step 1: 假设文档生成成功 (长度: {len(hyde_doc)})")
         logger.debug(f"假设文档预览: {hyde_doc[:100]}...")
     except Exception as e:
-        logger.error(f"Step 1 (生成假设文档) 发生异常: {e}", exc_info=True)
+        logger.error("Step 1 (生成假设文档) 发生异常 ({})", type(e).__name__)
         # HyDE生成失败属于非阻断性错误，可选择直接返回空或降级处理，此处直接返回空结果
+        add_done_task(session_id, node_name, is_stream)
         return {}
 
     # 阶段2：用“重写问题 + 假设文档”检索切片
@@ -209,5 +214,5 @@ def node_search_embedding_hyde(state):
         return {}
     finally:
         # 无论成功失败，均标记任务结束
-        add_done_task(state["session_id"], sys._getframe().f_code.co_name, state.get("is_stream"))
+        add_done_task(session_id, node_name, is_stream)
         logger.info("---HyDE 节点处理结束---")

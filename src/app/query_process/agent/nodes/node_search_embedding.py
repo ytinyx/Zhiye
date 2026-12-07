@@ -33,6 +33,10 @@ def node_search_embedding(state):
     item_names = state.get("item_names")  # 提取已确认的标准化商品名列表（精准过滤用）
 
     logger.info(f"核心入参提取: query='{query}', item_names={item_names}")
+    if not item_names:
+        logger.info("item_names 为空，跳过商品向量检索")
+        add_done_task(state["session_id"], sys._getframe().f_code.co_name, state.get("is_stream"))
+        return {"embedding_chunks": []}
 
     # 2. 对改写后的用户问题执行向量化，生成BGEM3稠密+稀疏向量
     logger.info(f"开始为文本获取嵌入值: {query[:50]}..." if len(query) > 50 else f"开始为“{query}”文本获取嵌入值...")
@@ -53,11 +57,6 @@ def node_search_embedding(state):
     # 4. 构造Milvus混合搜索请求对象（核心步骤）
     # 先通过辅助函数生成商品名过滤表达式，精准过滤检索范围
     # 'item_name in ["苹果15", "华为P60"]'
-
-    # 若无商品名，直接返回None（不做过滤）
-    if not item_names:
-        logger.warning("item_names 为空，跳过检索，返回空结果")
-        return {"embedding_chunks": []}
 
     # 对每个商品名添加双引号，拼接为Milvus支持的in语法格式
     quoted = ", ".join(f'"{v}"' for v in item_names)

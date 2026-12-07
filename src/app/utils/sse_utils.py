@@ -102,4 +102,5 @@ async def sse_generator(session_id: str, request: Request):
     finally:
         print(f"[SSE] Generator finished for {session_id}")
         # 清理资源
-        remove_sse_queue(session_id)
+        if get_sse_queue(session_id) is stream_queue:
+            remove_sse_queue(session_id)

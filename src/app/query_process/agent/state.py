@@ -1,4 +1,4 @@
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 from typing import List
 import copy
 
@@ -21,6 +21,8 @@ class QueryGraphState(TypedDict):
     # 生成过程中的数据
     prompt: str  # 组装好的 Prompt
     answer: str  # 最终生成的答案
+    image_urls: NotRequired[list[str]]  # 最终回答的参考图片
+    model: NotRequired[str]  # 本次查询使用的文本模型
 
     # 辅助信息
     item_names: List[str]  # 提取出的商品名称

@@ -7,8 +7,8 @@ from typing import List, Dict, Any, Optional
 # 导入时间模块：用于生成时间戳，记录对话的创建时间
 from datetime import datetime
 # 导入pymongo核心模块：MongoDB原生Python驱动，实现数据库连接和操作
-# ASCENDING：表示升序排序，用于MongoDB索引和查询排序
-from pymongo import MongoClient, ASCENDING
+# DESCENDING：按降序读取最近的消息
+from pymongo import DESCENDING, MongoClient
 # 导入bson的ObjectId：MongoDB默认的主键类型，用于唯一标识文档
 from bson import ObjectId
 # 导入dotenv模块：用于从.env文件加载环境变量，避免硬编码敏感配置（如MongoDB连接地址）
@@ -85,25 +85,11 @@ def get_history_mongo_tool() -> HistoryMongoTool:
 
 
 def clear_history(session_id: str) -> int:
-    """
-    清空指定会话的所有历史对话记录
-    :param session_id: 会话唯一标识，用于筛选要删除的记录
-    :return: 实际删除的文档数量，删除失败返回0
-    """
-    # 获取全局的HistoryMongoTool实例，使用单例模式避免重复创建数据库连接
+    """清空指定会话，返回删除的消息数量。"""
     mongo_tool = get_history_mongo_tool()
-    try:
-        # 执行批量删除操作：删除所有session_id匹配的文档
-        result = mongo_tool.chat_message.delete_many({"session_id": session_id})
-        # 记录删除成功日志，包含删除数量和会话ID，便于问题排查
-        logging.info(f"Deleted {result.deleted_count} messages for session {session_id}")
-        # 返回实际删除的数量（delete_many的返回对象包含deleted_count属性）
-        return result.deleted_count
-    except Exception as e:
-        # 捕获删除异常，记录错误日志，包含会话ID
-        logging.error(f"Error clearing history for session {session_id}: {e}")
-        # 异常时返回0，标识删除失败
-        return 0
+    result = mongo_tool.chat_message.delete_many({"session_id": session_id})
+    logging.info("Deleted %s messages for session %s", result.deleted_count, session_id)
+    return result.deleted_count
 
 
 def save_chat_message(
@@ -190,33 +176,27 @@ def update_message_item_names(ids: List[str], item_names: List[str]) -> int:
         return 0
 
 
-def get_recent_messages(session_id: str, limit: int = 10) -> List[Dict[str, Any]]:
-    """
-    查询指定会话的最近N条对话记录，返回原始字典格式
-    结果按时间正序排列，可直接喂给LLM作为上下文
-    :param session_id: 会话唯一标识，用于筛选指定会话的记录
-    :param limit: 条数限制，默认返回最近10条
-    :return: 对话记录列表（字典格式），查询失败返回空列表
-    """
-    # 获取全局的HistoryMongoTool实例，使用单例模式
-    mongo_tool = get_history_mongo_tool()
+def get_recent_messages(
+    session_id: str,
+    limit: int = 10,
+    *,
+    raise_on_error: bool = False,
+) -> List[Dict[str, Any]]:
+    """查询最新的消息并按时间正序返回。读取失败时默认返回空列表。"""
     try:
-        # 构造查询条件：仅查询指定session_id的记录
-        query = {"session_id": session_id}
-
-        # 执行查询：按时间戳升序排序，限制返回条数
-        # find(query)：获取符合条件的游标（惰性加载，不立即查询）
-        # sort("ts", ASCENDING)：按ts字段升序（从旧到新），适配LLM上下文顺序
-        # limit(limit)：限制返回的最大条数
-        cursor = mongo_tool.chat_message.find(query).sort("ts", ASCENDING).limit(limit)
-        # 将游标转为列表，触发实际数据库查询，获取所有符合条件的文档
+        mongo_tool = get_history_mongo_tool()
+        cursor = (
+            mongo_tool.chat_message.find({"session_id": session_id})
+            .sort([("ts", DESCENDING), ("_id", DESCENDING)])
+            .limit(limit)
+        )
         messages = list(cursor)
-        # 返回查询结果列表
+        messages.reverse()
         return messages
-    except Exception as e:
-        # 捕获查询异常，记录错误日志
-        logging.error(f"Error getting recent messages: {e}")
-        # 异常时返回空列表，避免上层处理None报错
+    except Exception:
+        if raise_on_error:
+            raise
+        logging.exception("Failed to read recent chat messages")
         return []
 
 

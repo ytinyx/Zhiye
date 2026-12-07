@@ -1,5 +1,5 @@
 import sys
-from app.utils.task_utils import add_running_task, add_done_task, set_task_result
+from app.utils.task_utils import add_running_task, add_done_task
 from app.utils.sse_utils import push_to_session, SSEEvent
 from app.query_process.agent.state import QueryGraphState
 from app.core.logger import logger
@@ -18,17 +18,11 @@ def step_1_check_answer(state) -> bool:
     - 若已存在：按需推送流式 delta（用于 SSE），并返回 True
     - 若不存在：返回 False
     """
-    answer = state.get("answer", None)
-    is_stream = state.get("is_stream")
-    if answer:
-        if is_stream:
-            logger.info("---Step 1: 发现已有答案，执行流式推送---")
-            push_to_session(state["session_id"], SSEEvent.DELTA, {"delta": answer})
-        else:
-            set_task_result(state["session_id"], "answer", answer)
-        return True
-    else:
-        return False
+    answer = state.get("answer")
+    if answer and state.get("is_stream"):
+        logger.info("---Step 1: 发现已有答案，执行流式推送---")
+        push_to_session(state["session_id"], SSEEvent.DELTA, {"delta": answer})
+    return bool(answer)
 
 
 def step_2_construct_prompt(state: QueryGraphState) -> str:
@@ -139,48 +133,26 @@ def step_3_generate_response(state: QueryGraphState, prompt: str) -> QueryGraphS
     logger.info("---Step 3: 开始生成回答 (LLM Generation)---")
     logger.debug(f"最终Prompt内容: {prompt}")
 
-    # 获取 LLM 客户端
-    # 注意：这里我们使用统一的 get_llm_client 获取实例
-    llm = get_llm_client()
+    llm = get_llm_client(model=state.get("model"))
+    session_id = state["session_id"]
 
-    # 判断是否需要流式输出
-    # 通常 state 中会注入 stream_queue 用于 SSE 推送
-    session_id = state.get("session_id")
-    is_stream = state.get("is_stream")
-
-    if is_stream:
+    if state.get("is_stream"):
         logger.info(f"模式: 流式输出 (Streaming), Session: {session_id}")
-        final_text = ""
-        try:
-            # 使用 stream 方法进行流式生成
-            for chunk in llm.stream(prompt):
-                delta = getattr(chunk, "content", "") or ""  # chunk.content
-                if delta:
-                    final_text += delta
-                    # 将增量内容放入队列
-                    push_to_session(session_id, SSEEvent.DELTA, {"delta": delta})
-
-            logger.info(f"流式输出完成，总长度: {len(final_text)}")
-
-        except Exception as e:
-            logger.error(f"流式生成出错: {e}", exc_info=True)
-            # 发生错误时，尝试推送到前端
-            push_to_session(session_id, SSEEvent.ERROR, {"error": str(e)})
-
-        state["answer"] = final_text
+        chunks = []
+        for chunk in llm.stream(prompt):
+            delta = chunk.content
+            if delta:
+                chunks.append(delta)
+                push_to_session(session_id, SSEEvent.DELTA, {"delta": delta})
+        answer = "".join(chunks)
     else:
-        # 非流式直接调用
         logger.info(f"模式: 非流式输出 (Blocking), Session: {session_id}")
-        try:
-            response = llm.invoke(prompt)
-            content = response.content
-            state["answer"] = content
-            set_task_result(session_id, "answer", content)
-            logger.info(f"生成回答完成，长度: {len(content)}")
-        except Exception as e:
-            logger.error(f"生成回答出错: {e}", exc_info=True)
-            state["answer"] = "抱歉，生成回答时出现错误。"
+        answer = llm.invoke(prompt).content
 
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("模型未返回文本回答")
+    state["answer"] = answer
+    logger.info(f"生成回答完成，长度: {len(answer)}")
     return state
 
 
@@ -279,19 +251,7 @@ def step_4_write_history(state: QueryGraphState, image_urls=None) -> QueryGraphS
 
 def node_answer_output(state: QueryGraphState) -> QueryGraphState:
     """
-    1 判断state 中的answer是否已经存在，如果存在直接输出answer中的答案，注意判断是否需要流式输出需要则流式输出
-    2 根据state中的问题、重新问题、历史对话、提问商品（item_names）、 重排内容 组织prompt 并调用llm 生成答案
-    3 阶段三：调用大模型输出答案 注意判断是否需要流式输出需要则流式输出
-    4 把答案写入到mongodb的history中 利用utils/mongo_history_utils.py中的save_chat_message方法
-    5 做最后一次push操作（主要是为了触发前端图片渲染)
-       {
-          "answer": "HAK 180 烫金机的操作面板位于...（大模型生成的纯文本）...",
-          "status": "completed",
-          "image_urls": [
-              "http://local-server/images/panel_view.jpg",
-              "http://local-server/images/button_detail.jpg"
-          ]
-        }
+    生成或复用当前答案，收集配图并写入历史。流式查询在生成期间发送文字增量。
     """
     logger.info("---node_answer_output (答案生成) 节点开始处理---")
     add_running_task(state['session_id'], sys._getframe().f_code.co_name, state.get("is_stream"))
@@ -309,6 +269,7 @@ def node_answer_output(state: QueryGraphState) -> QueryGraphState:
 
     # 提取图片URL（用于历史记录和前端展示）
     image_urls = _extract_images_from_docs(state.get("reranked_docs") or [])
+    state["image_urls"] = image_urls
 
     # 阶段四：把答案写入到mongodb的history中
     if state.get("answer"):
@@ -316,19 +277,6 @@ def node_answer_output(state: QueryGraphState) -> QueryGraphState:
         step_4_write_history(state, image_urls=image_urls)
 
     add_done_task(state['session_id'], sys._getframe().f_code.co_name, state.get("is_stream"))
-
-    # 阶段五: 流式输出结束，发送 final 事件 [最后兜底，确保图片都能争取渲染和结束]
-    logger.info(f"---发送 final 事件---图片为：{image_urls}")
-    if state.get("is_stream"):
-        push_to_session(
-            state['session_id'],
-            SSEEvent.FINAL,
-            {
-                "answer": state["answer"],
-                "status": "completed",
-                "image_urls": image_urls  # 发送图片URL给前端
-            }
-        )
 
     logger.info("---node_answer_output 节点处理结束---")
     return state

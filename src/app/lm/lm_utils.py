@@ -1,17 +1,52 @@
 # 环境配置与依赖导入
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import os
+from typing import Iterator, Optional, TYPE_CHECKING
+
+import httpx
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.exceptions import LangChainException
-from typing import Optional
 
 # 项目内部依赖
 from app.conf.lm_config import lm_config
 from app.core.logger import logger
+from app.lm.provider_connection import chat_provider_extra_body
+
+if TYPE_CHECKING:
+    from app.conf.chat_model_catalog import ChatProvider
 
 # 全局缓存：键为(模型名, JSON输出模式)元组，值为ChatOpenAI实例
 # 作用：避免重复初始化客户端，提升性能，统一实例管理
 _llm_client_cache = {}
+
+
+@dataclass
+class _ProviderScope:
+    provider: ChatProvider
+    http_client: httpx.Client
+    clients: dict[tuple[str, bool], ChatOpenAI] = field(default_factory=dict)
+
+
+_chat_scope: ContextVar[_ProviderScope | None] = ContextVar("chat_provider_scope", default=None)
+
+
+@contextmanager
+def use_chat_provider(provider: ChatProvider | None) -> Iterator[None]:
+    if provider is None:
+        yield
+        return
+
+    with httpx.Client(follow_redirects=False, timeout=45, trust_env=False) as http_client:
+        current = _chat_scope.set(_ProviderScope(provider, http_client))
+        try:
+            yield
+        finally:
+            _chat_scope.reset(current)
 
 
 def get_llm_client(model: Optional[str] = None, json_mode: bool = False) -> ChatOpenAI:
@@ -27,25 +62,29 @@ def get_llm_client(model: Optional[str] = None, json_mode: bool = False) -> Chat
     :raise Exception: 模型初始化失败（LangChain封装层异常）
     """
     # 1. 确定目标模型（优先级递减，保证模型名非空）
-    target_model = model or lm_config.llm_model or "qwen3-32b"
+    target_model = model or lm_config.default_chat_model
     # 缓存键：模型名+JSON模式，唯一标识不同配置的客户端
     cache_key = (target_model, json_mode)
 
     # 2. 缓存命中：直接返回已初始化的实例，避免重复创建
-    if cache_key in _llm_client_cache:
+    scope = _chat_scope.get()
+    cache = scope.clients if scope else _llm_client_cache
+    if cache_key in cache:
         logger.debug(f"[LLM客户端] 缓存命中，直接返回实例：模型={target_model}，JSON模式={json_mode}")
-        return _llm_client_cache[cache_key]
+        return cache[cache_key]
 
     # 3. 核心配置校验：拦截缺失的API关键配置，提前抛出明确异常
-    if not lm_config.api_key:
+    api_key = scope.provider.api_key if scope else lm_config.api_key
+    base_url = scope.provider.base_url if scope else lm_config.base_url
+    if not api_key:
         raise ValueError("[LLM客户端] 配置缺失：请在.env中配置OPENAI_API_KEY（大模型API密钥）")
-    if not lm_config.base_url:
+    if not base_url:
         raise ValueError("[LLM客户端] 缺少 API 基础地址，请在 .env 中设置 OPENAI_BASE_URL。")
     logger.info(f"[LLM客户端] 开始初始化新实例：模型={target_model}，JSON模式={json_mode}")
 
     # 4. 配置参数组装：区分「国产模型私有参数」和「OpenAI通用参数」
     # extra_body：千问/即梦等国产模型专属私有参数（LangChain透传至API）
-    extra_body = {"enable_thinking": False}  # 千问专属：关闭思考链输出，减少冗余内容
+    extra_body = chat_provider_extra_body(base_url) if scope else {"enable_thinking": False}
     # model_kwargs：OpenAI通用参数，所有兼容API均支持
     model_kwargs = {}
     if json_mode:
@@ -62,19 +101,21 @@ def get_llm_client(model: Optional[str] = None, json_mode: bool = False) -> Chat
 
     # 5. 客户端初始化：捕获LangChain封装层异常，抛出更友好的提示
     try:
+        connection_options = {"http_client": scope.http_client, "max_retries": 0, "stream_usage": False} if scope else {}
         llm_client = ChatOpenAI(
             model=target_model,  # 目标模型名
-            temperature=lm_config.llm_temperature or 0.1,  # 低温度保证输出确定性（0~1）
-            api_key=lm_config.api_key,  # API密钥
-            base_url=lm_config.base_url,  # API基础地址（适配国产模型代理地址）
+            temperature=None if scope else lm_config.llm_temperature or 0.1,
+            api_key=api_key,
+            base_url=base_url,
             extra_body=extra_body,  # 国产模型私有参数透传
             model_kwargs=model_kwargs,  # OpenAI通用参数
+            **connection_options,
         )
     except LangChainException as e:
         raise Exception(f"[LLM客户端] 模型【{target_model}】初始化失败（LangChain层）：{str(e)}") from e
 
     # 6. 新实例存入全局缓存，供后续调用复用
-    _llm_client_cache[cache_key] = llm_client
+    cache[cache_key] = llm_client
     logger.info(f"[LLM客户端] 实例初始化成功并缓存：模型={target_model}，JSON模式={json_mode}")
 
     return llm_client

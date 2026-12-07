@@ -1,13 +1,16 @@
 import os
 from pymilvus import MilvusClient, AnnSearchRequest, WeightedRanker
+from pymilvus.client.types import LoadState
+from pymilvus.exceptions import MilvusException
 from app.conf.milvus_config import milvus_config
 from app.core.logger import logger
 
 # 全局Milvus客户端实例，实现单例复用
 _milvus_client = None
+_STARTUP_MILVUS_TIMEOUT = 5.0
 
 
-def get_milvus_client():
+def get_milvus_client(*, timeout: float | None = None):
     """
     Milvus客户端单例获取方法
     实现客户端连接复用，避免重复创建连接消耗资源
@@ -23,12 +26,37 @@ def get_milvus_client():
                 logger.error("Milvus客户端连接失败：缺少MILVUS_URL环境变量配置")
                 return None
             # 初始化Milvus客户端
-            _milvus_client = MilvusClient(uri=milvus_uri)
+            _milvus_client = MilvusClient(uri=milvus_uri, timeout=timeout)
             logger.info("Milvus客户端连接成功")
         return _milvus_client
     except Exception as e:
         logger.error(f"Milvus客户端连接异常：{str(e)}", exc_info=True)
         return None
+
+
+def load_query_collections() -> None:
+    """Load the existing collections needed for product and document retrieval."""
+    collections = dict.fromkeys((milvus_config.chunks_collection, milvus_config.item_name_collection))
+    if not milvus_config.milvus_url or not any(collections):
+        return
+
+    timeout = _STARTUP_MILVUS_TIMEOUT
+    client = get_milvus_client(timeout=timeout)
+    if client is None:
+        return
+
+    for name in collections:
+        if not name:
+            continue
+        try:
+            if not client.has_collection(name, timeout=timeout):
+                continue
+            state = client.get_load_state(name, timeout=timeout)
+            if state.get("state") != LoadState.Loaded:
+                client.load_collection(name, timeout=timeout)
+            logger.info("Milvus 查询集合已加载：{}", name)
+        except MilvusException as error:
+            logger.warning("Milvus 查询集合 {} 启动加载失败：{}", name, error)
 
 
 def _coerce_int64_ids(ids):

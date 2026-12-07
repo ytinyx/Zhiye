@@ -28,9 +28,9 @@ Copy-Item .env.example .env
 
 | 用途 | 配置 |
 | --- | --- |
-| 文本生成与图片理解 | 填写 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`LLM_DEFAULT_MODEL` 和 `VL_MODEL`。模型名由所用服务商提供。 |
+| 文本生成与图片理解 | 填写 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`LLM_DEFAULT_MODEL` 和 `VL_MODEL`。可用 `LLM_CHAT_MODELS` 添加当前服务账号已开通的其他聊天模型 ID，用英文逗号分隔。 |
 | PDF 解析 | 导入 PDF 时需要 `MINERU_API_TOKEN`，接口使用 [MinerU 精准解析 API](https://mineru.net/apiManage/docs)。 |
-| 联网搜索 | 填写百炼 WebSearch MCP 的 `MCP_DASHSCOPE_BASE_URL`。当前查询请求会调用该服务，并以 `OPENAI_API_KEY` 作为认证凭据。 |
+| 联网搜索 | 填写百炼 WebSearch MCP 的 `MCP_DASHSCOPE_BASE_URL`。问答的检索流程使用 `OPENAI_API_KEY` 作为该服务的认证凭据。 |
 | 本地模型 | `BGE_M3_PATH` 和 `BGE_RERANKER_LARGE` 可填写本地模型目录。使用示例中的模型仓库名时，首次运行需要下载模型。 |
 | 数据存储 | 默认连接本地 MongoDB、Milvus 和 MinIO。请自行设置 `MINIO_ACCESS_KEY` 和 `MINIO_SECRET_KEY`。 |
 
@@ -48,10 +48,21 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe .\scripts\start_local.py --only query --only import
 ```
 
+问答服务启动时会加载 Milvus 中已有的商品名和文档切片集合。首次使用时，集合会随文档导入创建。
+
 1. 打开[文件导入页](http://127.0.0.1:8002/import.html)，上传 `.pdf` 或 `.md`，等处理完成。
 2. 打开[知识库问答页](http://127.0.0.1:8001/chat.html)，输入一个能在已导入文档里找到答案的问题。
 
 接口文档可在[导入服务](http://127.0.0.1:8002/docs)和[问答服务](http://127.0.0.1:8001/docs)中查看。
+
+### 聊天模型设置
+
+1. 打开问答页右上角的「设置」，点击「添加服务商」。
+2. 填写服务商名称、OpenAI 兼容的 Base URL 和 API Key。点击「获取模型」勾选，或手动添加模型 ID。
+3. 点击「测试并保存」。服务会执行简短的 JSON 和流式请求，双项验证通过后才保存。
+4. 在设置中可指定默认模型，也能在输入框下方为下一轮问答切换模型。保存后的选项即时更新。
+
+`.env` 中的聊天模型始终可选。通过页面新增的供应商和默认项保存在 `.data/chat-models.sqlite3`，其中的 API Key 由当前 Windows 用户加密保护。迁移到另一个 Windows 账户后，可通过编辑服务商重新填写密钥。
 
 ## 代码结构
 
